@@ -10,11 +10,16 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List, Optional
 
+from logsentinel import AnomalyDetector, parse_line
+from logsentinel.parser import PARSERS
 from mcp.server.mcpserver import MCPServer
 from secretscope import BUILTIN_RULES, AllowList, SecretScanner
 from secretscope.rules import SEVERITY_ORDER
 
 from . import __version__
+
+#: Hard cap on how many log lines a single call may process.
+MAX_LOG_LINES = 5000
 
 server = MCPServer(
     "mcpops",
@@ -23,7 +28,9 @@ server = MCPServer(
     description="Ops tools for agents: secret scanning (secretscope) and log anomaly detection (logsentinel).",
     instructions=(
         "Use scan_text/scan_paths/scan_git to find leaked secrets in code or "
-        "git history."
+        "git history. Use parse_logs to structure raw log lines and "
+        "detect_anomalies to flag unusual ones against the traffic in the "
+        "same batch."
     ),
 )
 
@@ -106,10 +113,79 @@ def list_rules() -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# logsentinel tools
+# ---------------------------------------------------------------------------
+
+
+def _parse(lines: List[str], parser: str):
+    if parser not in PARSERS:
+        raise ValueError(f"unknown parser {parser!r} (known: {sorted(PARSERS)})")
+    trimmed = lines[:MAX_LOG_LINES]
+    return trimmed, [parse_line(line, parser) for line in trimmed]
+
+
+def parse_logs(lines: List[str], parser: str = "generic-iso") -> Dict[str, Any]:
+    """Parse raw log lines into structured records.
+
+    Args:
+        lines: Raw log lines, one per entry (max 5000).
+        parser: One of ``generic-iso``, ``apache-common`` or
+            ``syslog-rfc5424-ish``.
+
+    Returns:
+        ``{"records": [{timestamp, level, message, fields}, ...], "count": n}``.
+    """
+    kept, parsed = _parse(lines, parser)
+    records = [
+        {
+            "timestamp": ll.timestamp.isoformat() if ll.timestamp else None,
+            "level": ll.level,
+            "message": ll.message,
+            "fields": ll.fields,
+        }
+        for ll in parsed
+    ]
+    return {"records": records, "count": len(records), "truncated": len(lines) - len(kept)}
+
+
+def detect_anomalies(
+    lines: List[str],
+    parser: str = "generic-iso",
+    threshold: float = 0.6,
+) -> Dict[str, Any]:
+    """Fit an isolation forest on the batch and return its anomalous lines.
+
+    Args:
+        lines: Raw log lines, one per entry (max 5000).
+        parser: Log format, see :func:`parse_logs`.
+        threshold: Score in (0, 1] above which a line counts as anomalous.
+
+    Returns:
+        ``{"anomalies": [{message, level, score}, ...], "count": n,
+        "scored": n, "truncated": n}``.
+    """
+    kept, parsed = _parse(lines, parser)
+    detector = AnomalyDetector(seed=17)
+    detector.fit(parsed)
+    scored = detector.score(parsed)
+    anomalies = [
+        {"message": s.message, "level": s.level, "score": round(s.score, 4)}
+        for s in scored
+        if s.score >= threshold
+    ]
+    return {
+        "anomalies": anomalies,
+        "count": len(anomalies),
+        "scored": len(scored),
+        "truncated": len(lines) - len(kept),
+    }
+
+
+# ---------------------------------------------------------------------------
 # registration
 # ---------------------------------------------------------------------------
 
-for _fn in (scan_text, scan_paths, scan_git, list_rules):
+for _fn in (scan_text, scan_paths, scan_git, list_rules, parse_logs, detect_anomalies):
     server.tool()(_fn)
 
 
